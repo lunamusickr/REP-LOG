@@ -1,0 +1,209 @@
+/* Firebase account sync for REP LOG (Firebase Web SDK compat). */
+(function () {
+  'use strict';
+
+  const CONFIG = {
+    apiKey: 'AIzaSyAsX5HF3HWjhnXMB5m9HLFr3fhmAhetYhw',
+    authDomain: 'replog-3ff95.firebaseapp.com',
+    projectId: 'replog-3ff95',
+    storageBucket: 'replog-3ff95.firebasestorage.app',
+    messagingSenderId: '25110249499',
+    appId: '1:25110249499:web:d929bd7318b96d0c78f8be'
+  };
+  const KEYS = [
+    'rep-log-v1', 'rep-inbody-v1', 'rep-diet-v1', 'rep-food-library-v1',
+    'rep-catalog-v1', 'rep-custom-exercises-v1', 'rep-diet-drafts-v1'
+  ];
+  const READY_KEY = 'rep-firebase-ready-uid-v1';
+  let auth, db, activeUid = null, syncing = false;
+  const writeTimers = new Map();
+  const originalSetItem = Storage.prototype.setItem;
+
+  function addStyles() {
+    const style = document.createElement('style');
+    style.textContent = `
+      #repAuthPanel{position:fixed;inset:0;z-index:99999;background:rgba(8,12,9,.88);display:grid;place-items:center;padding:20px}
+      #repAuthPanel[hidden]{display:none}#repAuthPanel .rep-auth-card{width:min(430px,100%);padding:26px;background:#171e1a;border:1px solid #2a352e;border-radius:18px;color:#edf3ee;box-shadow:0 22px 80px #0009}
+      #repAuthPanel h2{margin:0 0 8px;font-size:22px}#repAuthPanel p{color:#8d9b91;line-height:1.6;font-size:13px}
+      #repAuthPanel label{display:block;margin:14px 0 6px;color:#aab5ac;font-size:12px}#repAuthPanel input{width:100%;height:44px;padding:0 12px;background:#101512;border:1px solid #2a352e;border-radius:10px;color:#edf3ee}
+      #repAuthPanel .rep-auth-actions{display:flex;gap:9px;margin-top:16px;flex-wrap:wrap}#repAuthPanel button{min-height:40px;padding:9px 13px;background:#c7f36b;color:#18210e;border:0;border-radius:9px;font-weight:800}
+      #repAuthPanel button.secondary{background:#1d2621;color:#edf3ee;border:1px solid #2a352e}#repAuthPanel button:disabled{opacity:.55}
+      #repAuthPanel .rep-auth-msg{min-height:20px;color:#ed8375;font-size:12px;margin-top:12px}#repAccountBar{display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:8px;font-size:11px;color:#8d9b91}
+      #repAccountBar button{background:#1d2621;color:#edf3ee;border:1px solid #2a352e;border-radius:8px;padding:6px 9px;font:inherit}
+    `;
+    document.head.appendChild(style);
+  }
+
+  function makePanel() {
+    addStyles();
+    const panel = document.createElement('div');
+    panel.id = 'repAuthPanel';
+    panel.innerHTML = `<section class="rep-auth-card" role="dialog" aria-modal="true" aria-labelledby="repAuthTitle">
+      <h2 id="repAuthTitle">REP LOG 계정</h2><p id="repAuthIntro">로그인하면 기록이 Firebase 계정에 저장되어 다른 기기에서도 확인할 수 있어요.</p>
+      <div id="repAuthFields"><label for="repAuthEmail">이메일</label><input id="repAuthEmail" type="email" autocomplete="username" placeholder="name@example.com"><label for="repAuthPassword">비밀번호</label><input id="repAuthPassword" type="password" autocomplete="current-password" placeholder="6자 이상"></div>
+      <div class="rep-auth-actions" id="repAuthButtons"><button id="repSignIn">로그인</button><button class="secondary" id="repSignUp">계정 만들기</button><button class="secondary" id="repResetPassword">비밀번호 재설정</button></div>
+      <div class="rep-auth-msg" id="repAuthMessage" role="status"></div>
+    </section>`;
+    document.body.appendChild(panel);
+    return panel;
+  }
+
+  function message(text, error) {
+    const el = document.getElementById('repAuthMessage');
+    if (el) { el.textContent = text || ''; el.style.color = error ? '#ed8375' : '#c7f36b'; }
+  }
+
+  function accountBar(user) {
+    let bar = document.getElementById('repAccountBar');
+    if (!bar) {
+      bar = document.createElement('div'); bar.id = 'repAccountBar';
+      document.querySelector('.top-right')?.insertAdjacentElement('afterend', bar);
+    }
+    bar.innerHTML = `<span>${escapeHtml(user.email || '로그인됨')} · Firebase 저장</span><button type="button" id="repSignOut">로그아웃</button>`;
+    document.getElementById('repSignOut').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
+  }
+
+  function escapeHtml(value) { return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function localValue(key) { try { return JSON.parse(originalSetItem === Storage.prototype.setItem ? localStorage.getItem(key) : null); } catch { return null; } }
+  function docRef(uid, key) { return db.collection('users').doc(uid).collection('appData').doc(key); }
+
+  function scheduleCloudWrite(key, value) {
+    if (!activeUid || syncing || !KEYS.includes(key)) return;
+    clearTimeout(writeTimers.get(key));
+    const uid = activeUid;
+    writeTimers.set(key, setTimeout(() => {
+      docRef(uid, key).set({ value: JSON.parse(value), updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
+        .catch(error => { console.error('Firebase save failed:', error); showToast('Firebase 저장에 실패했어요. 인터넷과 Firestore 규칙을 확인해주세요.'); });
+    }, 500));
+  }
+
+  Storage.prototype.setItem = function (key, value) {
+    originalSetItem.call(this, key, value);
+    if (this === localStorage) scheduleCloudWrite(String(key), String(value));
+  };
+
+  function showToast(text) {
+    const toast = document.querySelector('.toast');
+    if (toast) { toast.textContent = text; toast.classList.add('show'); setTimeout(() => toast.classList.remove('show'), 3000); }
+    else console.warn(text);
+  }
+
+  async function uploadLocal(uid) {
+    for (const key of KEYS) {
+      const raw = localStorage.getItem(key);
+      if (raw === null) continue;
+      await docRef(uid, key).set({ value: JSON.parse(raw), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    }
+  }
+
+  async function setupAccount(user, panel) {
+    activeUid = user.uid;
+    panel.querySelector('.rep-auth-card').innerHTML = '<h2>기록을 불러오는 중</h2><p>Firebase 계정의 운동·InBody·식단 기록을 확인하고 있어요.</p><div class="rep-auth-msg" id="repAuthMessage"></div>';
+    try {
+      const snapshots = await Promise.all(KEYS.map(key => docRef(user.uid, key).get()));
+      const hasCloudData = snapshots.some(snapshot => snapshot.exists);
+      const ready = sessionStorage.getItem(READY_KEY) === user.uid;
+      if (!ready && hasCloudData) {
+        syncing = true;
+        for (let i = 0; i < KEYS.length; i++) {
+          if (snapshots[i].exists && Object.prototype.hasOwnProperty.call(snapshots[i].data(), 'value')) {
+            originalSetItem.call(localStorage, KEYS[i], JSON.stringify(snapshots[i].data().value));
+          } else if (localStorage.getItem(KEYS[i]) !== null) {
+            await docRef(user.uid, KEYS[i]).set({ value: JSON.parse(localStorage.getItem(KEYS[i])), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+          }
+        }
+        syncing = false;
+        sessionStorage.setItem(READY_KEY, user.uid);
+        location.reload();
+        return;
+      }
+      if (!ready && !hasCloudData) {
+        const hasLocal = KEYS.some(key => localStorage.getItem(key) !== null);
+        panel.querySelector('.rep-auth-card').innerHTML = `<h2>${hasLocal ? '기존 기록 가져오기' : '계정 준비 완료'}</h2><p>${hasLocal ? '이 브라우저에 저장된 운동·InBody·식단 기록을 이 계정에 한 번 옮길까요? 기존 기록은 브라우저에도 그대로 남습니다.' : '이 계정에 기록을 저장할 준비가 됐어요. 이제 기록을 입력하면 자동으로 저장됩니다.'}</p><div class="rep-auth-actions">${hasLocal ? '<button id="repImportLocal">기존 기록 가져오기</button><button class="secondary" id="repStartEmpty">빈 계정으로 시작</button>' : '<button id="repStartEmpty">시작하기</button>'}<button class="secondary" id="repCancelImport">로그아웃</button></div><div class="rep-auth-msg" id="repAuthMessage"></div>`;
+        const finish = async (importLocal) => {
+          try {
+            syncing = true;
+            if (importLocal) await uploadLocal(user.uid);
+            else {
+              for (const key of KEYS) {
+                const defaults = key === 'rep-log-v1' || key === 'rep-inbody-v1' || key === 'rep-food-library-v1' ? [] : {};
+                await docRef(user.uid, key).set({ value: defaults, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+                originalSetItem.call(localStorage, key, JSON.stringify(defaults));
+              }
+            }
+            syncing = false; sessionStorage.setItem(READY_KEY, user.uid); location.reload();
+          } catch (error) { syncing = false; message('기록 연결에 실패했어요. Firestore 설정과 보안 규칙을 확인해주세요.', true); console.error(error); }
+        };
+        document.getElementById('repImportLocal')?.addEventListener('click', () => finish(true));
+        document.getElementById('repStartEmpty')?.addEventListener('click', () => finish(false));
+        document.getElementById('repCancelImport').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
+        return;
+      }
+      sessionStorage.setItem(READY_KEY, user.uid);
+      accountBar(user);
+      panel.hidden = true;
+    } catch (error) {
+      syncing = false;
+      panel.querySelector('.rep-auth-card').innerHTML = '<h2>Firebase 연결에 실패했어요</h2><p>Firestore 데이터베이스를 만들었는지, 보안 규칙을 게시했는지 확인해주세요.</p><div class="rep-auth-msg" id="repAuthMessage"></div><div class="rep-auth-actions"><button id="repTryAgain">다시 시도</button><button class="secondary" id="repLogOutError">로그아웃</button></div>';
+      message(error.code === 'permission-denied' ? '권한이 거부됐어요. 아래 안내의 Firestore 규칙을 확인해주세요.' : (error.message || '연결 오류'), true);
+      document.getElementById('repTryAgain').onclick = () => setupAccount(user, panel);
+      document.getElementById('repLogOutError').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
+      console.error('Firebase initialization/sync failed:', error);
+    }
+  }
+
+  function showAuthForm(panel) {
+    panel.hidden = false;
+    document.getElementById('repSignIn').onclick = async () => {
+      const email = document.getElementById('repAuthEmail').value.trim(), password = document.getElementById('repAuthPassword').value;
+      if (!email || !password) return message('이메일과 비밀번호를 입력해주세요.', true);
+      try { message('로그인 중…'); await auth.signInWithEmailAndPassword(email, password); }
+      catch (error) { message(authError(error), true); }
+    };
+    document.getElementById('repSignUp').onclick = async () => {
+      const email = document.getElementById('repAuthEmail').value.trim(), password = document.getElementById('repAuthPassword').value;
+      if (!email || !password) return message('이메일과 비밀번호를 입력해주세요.', true);
+      if (password.length < 6) return message('비밀번호는 6자 이상 입력해주세요.', true);
+      try { message('계정을 만드는 중…'); await auth.createUserWithEmailAndPassword(email, password); }
+      catch (error) { message(authError(error), true); }
+    };
+    document.getElementById('repResetPassword').onclick = async () => {
+      const email = document.getElementById('repAuthEmail').value.trim();
+      if (!email) return message('비밀번호 재설정 링크를 받을 이메일을 입력해주세요.', true);
+      try { await auth.sendPasswordResetEmail(email); message('비밀번호 재설정 이메일을 보냈어요.'); }
+      catch (error) { message(authError(error), true); }
+    };
+  }
+
+  function authError(error) {
+    const messages = {
+      'auth/invalid-email':'이메일 주소를 확인해주세요.', 'auth/user-not-found':'등록된 계정이 없어요. 계정을 먼저 만들어주세요.',
+      'auth/wrong-password':'비밀번호가 맞지 않아요.', 'auth/invalid-credential':'이메일 또는 비밀번호가 맞지 않아요.',
+      'auth/email-already-in-use':'이미 가입된 이메일이에요. 로그인해주세요.', 'auth/weak-password':'비밀번호를 6자 이상 입력해주세요.',
+      'auth/unauthorized-domain':'Firebase 인증 설정의 승인된 도메인에 lunamusickr.github.io 를 추가해주세요.',
+      'auth/operation-not-allowed':'Firebase Authentication에서 이메일/비밀번호 로그인을 켜주세요.'
+    };
+    return messages[error.code] || error.message || '로그인에 실패했어요.';
+  }
+
+  async function start() {
+    const panel = makePanel();
+    try {
+      const loadSdk = url => new Promise((resolve, reject) => { const s = document.createElement('script'); s.src = url; s.onload = resolve; s.onerror = reject; document.head.appendChild(s); });
+      await loadSdk('https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js');
+      await loadSdk('https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js');
+      await loadSdk('https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore-compat.js');
+      const app = firebase.apps.length ? firebase.app() : firebase.initializeApp(CONFIG);
+      auth = app.auth(); db = app.firestore();
+      showAuthForm(panel);
+      auth.onAuthStateChanged(user => {
+        if (user) setupAccount(user, panel);
+        else { activeUid = null; showAuthForm(panel); }
+      });
+    } catch (error) {
+      panel.querySelector('.rep-auth-card').innerHTML = '<h2>Firebase SDK를 불러올 수 없어요</h2><p>인터넷 연결을 확인한 뒤 페이지를 새로고침해주세요.</p><div class="rep-auth-msg"></div>';
+      console.error(error);
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true }); else start();
+})();

@@ -1,7 +1,7 @@
-const CACHE_NAME = 'rep-log-github-pages-v34';
+const CACHE_NAME = 'rep-log-github-pages-v35';
 const APP_ROOT = self.registration.scope;
 const APP_URL = new URL('./index.html', APP_ROOT).pathname;
-const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'].map(path => new URL(path, APP_ROOT).pathname);
+const APP_SHELL = ['./', './index.html', './cloud-sync.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'].map(path => new URL(path, APP_ROOT).pathname);
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
 });
