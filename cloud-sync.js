@@ -29,7 +29,10 @@
       #repAuthPanel .rep-auth-actions{display:flex;gap:9px;margin-top:16px;flex-wrap:wrap}#repAuthPanel button{min-height:40px;padding:9px 13px;background:#c7f36b;color:#18210e;border:0;border-radius:9px;font-weight:800}
       #repAuthPanel button.secondary{background:#1d2621;color:#edf3ee;border:1px solid #2a352e}#repAuthPanel button:disabled{opacity:.55}
       #repAuthPanel .rep-auth-msg{min-height:20px;color:#ed8375;font-size:12px;margin-top:12px}#repAccountBar{display:flex;align-items:center;gap:8px;justify-content:flex-end;margin-top:8px;font-size:11px;color:#8d9b91}
-      #repAccountBar button{background:#1d2621;color:#edf3ee;border:1px solid #2a352e;border-radius:8px;padding:6px 9px;font:inherit}
+      #repAccountBar button{background:#1d2621;color:#edf3ee;border:1px solid #2a352e;border-radius:8px;padding:6px 9px;font:inherit;white-space:nowrap}
+      @media(max-width:650px){#repAccountBar span{display:none}#repAccountBar{margin-top:0}}
+      #repCloseAuth{float:right;background:transparent!important;color:#8d9b91!important;border:1px solid #2a352e!important;padding:5px 9px!important;min-height:30px!important}
+      #repAuthPanel .rep-google{width:100%;background:#fff;color:#202124;border:1px solid #dadce0}
     `;
     document.head.appendChild(style);
   }
@@ -39,12 +42,15 @@
     const panel = document.createElement('div');
     panel.id = 'repAuthPanel';
     panel.innerHTML = `<section class="rep-auth-card" role="dialog" aria-modal="true" aria-labelledby="repAuthTitle">
-      <h2 id="repAuthTitle">REP LOG 계정</h2><p id="repAuthIntro">로그인하면 기록이 Firebase 계정에 저장되어 다른 기기에서도 확인할 수 있어요.</p>
+      <button type="button" id="repCloseAuth" aria-label="닫기">닫기</button><h2 id="repAuthTitle">REP LOG 계정</h2><p id="repAuthIntro">로그인하면 기록이 Firebase 계정에 저장되어 다른 기기에서도 확인할 수 있어요.</p>
       <div id="repAuthFields"><label for="repAuthEmail">이메일</label><input id="repAuthEmail" type="email" autocomplete="username" placeholder="name@example.com"><label for="repAuthPassword">비밀번호</label><input id="repAuthPassword" type="password" autocomplete="current-password" placeholder="6자 이상"></div>
-      <div class="rep-auth-actions" id="repAuthButtons"><button id="repSignIn">로그인</button><button class="secondary" id="repSignUp">계정 만들기</button><button class="secondary" id="repResetPassword">비밀번호 재설정</button></div>
+      <div class="rep-auth-actions" id="repAuthButtons"><button id="repSignIn">로그인</button><button class="secondary" id="repSignUp">이메일로 가입</button><button class="secondary" id="repResetPassword">비밀번호 재설정</button></div>
+      <div class="rep-auth-actions"><button type="button" class="rep-google" id="repGoogleSignIn">Google로 계속</button></div>
       <div class="rep-auth-msg" id="repAuthMessage" role="status"></div>
     </section>`;
     document.body.appendChild(panel);
+    panel.hidden = true;
+    document.getElementById('repCloseAuth').onclick = () => { panel.hidden = true; };
     return panel;
   }
 
@@ -59,12 +65,16 @@
       bar = document.createElement('div'); bar.id = 'repAccountBar';
       document.querySelector('.top-right')?.insertAdjacentElement('afterend', bar);
     }
-    bar.innerHTML = `<span>${escapeHtml(user.email || '로그인됨')} · Firebase 저장</span><button type="button" id="repSignOut">로그아웃</button>`;
-    document.getElementById('repSignOut').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
+    if (user) {
+      bar.innerHTML = `<span>${escapeHtml(user.email || 'Google 계정')} · Firebase 저장</span><button type="button" id="repSignOut">로그아웃</button>`;
+      document.getElementById('repSignOut').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
+    } else {
+      bar.innerHTML = '<span>기기에 저장 중</span><button type="button" id="repOpenLogin">로그인</button>';
+      document.getElementById('repOpenLogin').onclick = () => { const panel = document.getElementById('repAuthPanel'); if (panel) panel.hidden = false; };
+    }
   }
 
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-  function localValue(key) { try { return JSON.parse(originalSetItem === Storage.prototype.setItem ? localStorage.getItem(key) : null); } catch { return null; } }
   function docRef(uid, key) { return db.collection('users').doc(uid).collection('appData').doc(key); }
 
   function scheduleCloudWrite(key, value) {
@@ -144,7 +154,8 @@
       panel.hidden = true;
     } catch (error) {
       syncing = false;
-      panel.querySelector('.rep-auth-card').innerHTML = '<h2>Firebase 연결에 실패했어요</h2><p>Firestore 데이터베이스를 만들었는지, 보안 규칙을 게시했는지 확인해주세요.</p><div class="rep-auth-msg" id="repAuthMessage"></div><div class="rep-auth-actions"><button id="repTryAgain">다시 시도</button><button class="secondary" id="repLogOutError">로그아웃</button></div>';
+      panel.querySelector('.rep-auth-card').innerHTML = '<button type="button" id="repCloseAuth" aria-label="닫기">닫기</button><h2>Firebase 연결에 실패했어요</h2><p>Firestore 데이터베이스를 만들었는지, 보안 규칙을 게시했는지 확인해주세요. 로그인하지 않아도 이 기기에 기록할 수 있습니다.</p><div class="rep-auth-msg" id="repAuthMessage"></div><div class="rep-auth-actions"><button id="repTryAgain">다시 시도</button><button class="secondary" id="repLogOutError">로그아웃</button></div>';
+      document.getElementById('repCloseAuth').onclick = () => { panel.hidden = true; };
       message(error.code === 'permission-denied' ? '권한이 거부됐어요. 아래 안내의 Firestore 규칙을 확인해주세요.' : (error.message || '연결 오류'), true);
       document.getElementById('repTryAgain').onclick = () => setupAccount(user, panel);
       document.getElementById('repLogOutError').onclick = async () => { sessionStorage.removeItem(READY_KEY); await auth.signOut(); location.reload(); };
@@ -153,7 +164,23 @@
   }
 
   function showAuthForm(panel) {
-    panel.hidden = false;
+    panel.hidden = true;
+    accountBar(null);
+    document.getElementById('repCloseAuth').onclick = () => { panel.hidden = true; };
+    document.getElementById('repGoogleSignIn').onclick = async () => {
+      try {
+        const provider = new firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        message('Google 계정으로 연결 중…');
+        await auth.signInWithPopup(provider);
+      } catch (error) {
+        if (error.code === 'auth/popup-blocked' || error.code === 'auth/operation-not-supported-in-this-environment') {
+          try { await auth.signInWithRedirect(new firebase.auth.GoogleAuthProvider()); return; }
+          catch (redirectError) { error = redirectError; }
+        }
+        message(authError(error), true);
+      }
+    };
     document.getElementById('repSignIn').onclick = async () => {
       const email = document.getElementById('repAuthEmail').value.trim(), password = document.getElementById('repAuthPassword').value;
       if (!email || !password) return message('이메일과 비밀번호를 입력해주세요.', true);
@@ -181,13 +208,16 @@
       'auth/wrong-password':'비밀번호가 맞지 않아요.', 'auth/invalid-credential':'이메일 또는 비밀번호가 맞지 않아요.',
       'auth/email-already-in-use':'이미 가입된 이메일이에요. 로그인해주세요.', 'auth/weak-password':'비밀번호를 6자 이상 입력해주세요.',
       'auth/unauthorized-domain':'Firebase 인증 설정의 승인된 도메인에 lunamusickr.github.io 를 추가해주세요.',
-      'auth/operation-not-allowed':'Firebase Authentication에서 이메일/비밀번호 로그인을 켜주세요.'
+      'auth/operation-not-allowed':'Firebase Authentication에서 이 로그인 방식을 사용 설정해주세요.',
+      'auth/account-exists-with-different-credential':'이 이메일은 다른 로그인 방식으로 이미 가입되어 있어요. 기존 방식으로 로그인해주세요.',
+      'auth/popup-closed-by-user':'Google 로그인 창이 닫혔어요. 다시 시도해주세요.'
     };
     return messages[error.code] || error.message || '로그인에 실패했어요.';
   }
 
   async function start() {
     const panel = makePanel();
+    accountBar(null);
     try {
       const loadSdk = url => new Promise((resolve, reject) => { const s = document.createElement('script'); s.src = url; s.onload = resolve; s.onerror = reject; document.head.appendChild(s); });
       await loadSdk('https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js');
@@ -196,6 +226,7 @@
       const app = firebase.apps.length ? firebase.app() : firebase.initializeApp(CONFIG);
       auth = app.auth(); db = app.firestore();
       showAuthForm(panel);
+      auth.getRedirectResult().catch(error => message(authError(error), true));
       auth.onAuthStateChanged(user => {
         if (user) setupAccount(user, panel);
         else { activeUid = null; showAuthForm(panel); }
