@@ -14,7 +14,7 @@
     'rep-log-v1', 'rep-inbody-v1', 'rep-diet-v1', 'rep-food-library-v1',
     'rep-catalog-v1', 'rep-custom-exercises-v1', 'rep-diet-drafts-v1'
   ];
-  const READY_KEY = 'rep-firebase-ready-uid-v1';
+  const READY_KEY = 'rep-firebase-ready-uid-v2';
   let auth, db, activeUid = null, syncing = false;
   const writeTimers = new Map();
   const originalSetItem = Storage.prototype.setItem;
@@ -77,13 +77,36 @@
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
   function docRef(uid, key) { return db.collection('users').doc(uid).collection('appData').doc(key); }
 
+  // The editor uses [weight, reps] tuples. Firestore needs a map between arrays.
+  function workoutSets(key, value, transform) {
+    if (key !== 'rep-log-v1' || !Array.isArray(value)) return value;
+    return value.map(row => Array.isArray(row.sets)
+      ? { ...row, sets: row.sets.map(transform) } : row);
+  }
+
+  function cloudRecord(key, value) {
+    return {
+      value: workoutSets(key, value, set => Array.isArray(set) ? { values: set } : set),
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    };
+  }
+
+  function localRecord(key, value) {
+    return JSON.stringify(workoutSets(key, value, set =>
+      Array.isArray(set?.values) ? set.values : set));
+  }
+
   function scheduleCloudWrite(key, value) {
     if (!activeUid || syncing || !KEYS.includes(key)) return;
     clearTimeout(writeTimers.get(key));
     const uid = activeUid;
-    writeTimers.set(key, setTimeout(() => {
-      docRef(uid, key).set({ value: JSON.parse(value), updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
-        .catch(error => { console.error('Firebase save failed:', error); showToast('Firebase 저장에 실패했어요. 인터넷과 Firestore 규칙을 확인해주세요.'); });
+    writeTimers.set(key, setTimeout(async () => {
+      try {
+        await docRef(uid, key).set(cloudRecord(key, JSON.parse(value)));
+      } catch (error) {
+        console.error('Firebase save failed:', error);
+        showToast('기기에만 저장됐어요. 클라우드 저장 실패 (' + (error.code || '오류') + ')');
+      }
     }, 500));
   }
 
@@ -98,28 +121,56 @@
     else console.warn(text);
   }
 
-  async function uploadLocal(uid) {
-    for (const key of KEYS) {
+  async function uploadLocal(uid, keys, empty = false) {
+    const records = new Map();
+    for (const key of keys) {
       const raw = localStorage.getItem(key);
-      if (raw === null) continue;
-      await docRef(uid, key).set({ value: JSON.parse(raw), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+      if (!empty && raw === null) continue;
+      const fallback = key === 'rep-catalog-v1' ? null : ['rep-log-v1','rep-inbody-v1','rep-food-library-v1'].includes(key) ? [] : {};
+      records.set(key, empty ? fallback : JSON.parse(raw));
     }
+    await db.runTransaction(async transaction => {
+      const current = await Promise.all([...records.keys()].map(key => transaction.get(docRef(uid, key))));
+      for (const doc of current) {
+        const value = doc.data()?.value;
+        if (doc.exists && !(doc.id === 'rep-log-v1' && Array.isArray(value) && !value.length)) {
+          throw new Error('다른 기기에서 기록이 변경됐어요. 새로고침 후 다시 시도해주세요.');
+        }
+      }
+      for (const [key, value] of records) transaction.set(docRef(uid, key), cloudRecord(key, value));
+    });
+    if (empty) for (const [key, value] of records) originalSetItem.call(localStorage, key, JSON.stringify(value));
   }
 
   async function setupAccount(user, panel) {
-    activeUid = user.uid;
+    activeUid = null;
     panel.querySelector('.rep-auth-card').innerHTML = '<h2>기록을 불러오는 중</h2><p>Firebase 계정의 운동·InBody·식단 기록을 확인하고 있어요.</p><div class="rep-auth-msg" id="repAuthMessage"></div>';
     try {
-      const snapshots = await Promise.all(KEYS.map(key => docRef(user.uid, key).get()));
+      const snapshots = await Promise.all(KEYS.map(key => docRef(user.uid, key).get({ source: 'server' })));
+      if (auth.currentUser?.uid !== user.uid) return;
       const hasCloudData = snapshots.some(snapshot => snapshot.exists);
       const ready = sessionStorage.getItem(READY_KEY) === user.uid;
       if (!ready && hasCloudData) {
         syncing = true;
+        const missing = KEYS.filter((key, i) => {
+          const local = JSON.parse(localStorage.getItem(key) || 'null');
+          if (!local || !Object.keys(local).length) return false;
+          if (!snapshots[i].exists) return true;
+          const remote = snapshots[i].data().value;
+          return key === 'rep-log-v1' && Array.isArray(remote) && !remote.length;
+        });
+        if (missing.length) {
+          if (!confirm((user.email || '현재 계정') + '에 없는 항목이 이 기기에 있어요. 기존 기록을 계정으로 가져올까요? 취소하면 기기 기록을 유지하고 로그아웃합니다.')) {
+            await auth.signOut();
+            location.reload();
+            return;
+          }
+          await uploadLocal(user.uid, missing);
+        }
         for (let i = 0; i < KEYS.length; i++) {
+          if (missing.includes(KEYS[i])) continue;
           if (snapshots[i].exists && Object.prototype.hasOwnProperty.call(snapshots[i].data(), 'value')) {
-            originalSetItem.call(localStorage, KEYS[i], JSON.stringify(snapshots[i].data().value));
-          } else if (localStorage.getItem(KEYS[i]) !== null) {
-            await docRef(user.uid, KEYS[i]).set({ value: JSON.parse(localStorage.getItem(KEYS[i])), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+            originalSetItem.call(localStorage, KEYS[i], localRecord(KEYS[i], snapshots[i].data().value));
           }
         }
         syncing = false;
@@ -128,21 +179,19 @@
         return;
       }
       if (!ready && !hasCloudData) {
+        panel.hidden = false;
         const hasLocal = KEYS.some(key => localStorage.getItem(key) !== null);
         panel.querySelector('.rep-auth-card').innerHTML = `<h2>${hasLocal ? '기존 기록 가져오기' : '계정 준비 완료'}</h2><p>${hasLocal ? '이 브라우저에 저장된 운동·InBody·식단 기록을 이 계정에 한 번 옮길까요? 기존 기록은 브라우저에도 그대로 남습니다.' : '이 계정에 기록을 저장할 준비가 됐어요. 이제 기록을 입력하면 자동으로 저장됩니다.'}</p><div class="rep-auth-actions">${hasLocal ? '<button id="repImportLocal">기존 기록 가져오기</button><button class="secondary" id="repStartEmpty">빈 계정으로 시작</button>' : '<button id="repStartEmpty">시작하기</button>'}<button class="secondary" id="repCancelImport">로그아웃</button></div><div class="rep-auth-msg" id="repAuthMessage"></div>`;
         const finish = async (importLocal) => {
           try {
             syncing = true;
-            if (importLocal) await uploadLocal(user.uid);
-            else {
-              for (const key of KEYS) {
-                const defaults = key === 'rep-log-v1' || key === 'rep-inbody-v1' || key === 'rep-food-library-v1' ? [] : {};
-                await docRef(user.uid, key).set({ value: defaults, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
-                originalSetItem.call(localStorage, key, JSON.stringify(defaults));
-              }
+            if (!importLocal && hasLocal && !confirm('이 기기의 기존 기록을 지우고 빈 계정으로 시작할까요?')) {
+              syncing = false;
+              return;
             }
+            await uploadLocal(user.uid, KEYS, !importLocal);
             syncing = false; sessionStorage.setItem(READY_KEY, user.uid); location.reload();
-          } catch (error) { syncing = false; message('기록 연결에 실패했어요. Firestore 설정과 보안 규칙을 확인해주세요.', true); console.error(error); }
+          } catch (error) { syncing = false; message(error.message || '기록을 가져오지 못했어요. 다시 시도해주세요.', true); console.error(error); }
         };
         document.getElementById('repImportLocal')?.addEventListener('click', () => finish(true));
         document.getElementById('repStartEmpty')?.addEventListener('click', () => finish(false));
@@ -150,6 +199,7 @@
         return;
       }
       sessionStorage.setItem(READY_KEY, user.uid);
+      activeUid = user.uid;
       accountBar(user);
       panel.hidden = true;
     } catch (error) {
@@ -229,7 +279,12 @@
       auth.getRedirectResult().catch(error => message(authError(error), true));
       auth.onAuthStateChanged(user => {
         if (user) setupAccount(user, panel);
-        else { activeUid = null; showAuthForm(panel); }
+        else {
+          activeUid = null;
+          sessionStorage.removeItem(READY_KEY);
+          if (document.getElementById('repSignIn')) showAuthForm(panel);
+          else location.reload();
+        }
       });
     } catch (error) {
       panel.querySelector('.rep-auth-card').innerHTML = '<h2>Firebase SDK를 불러올 수 없어요</h2><p>인터넷 연결을 확인한 뒤 페이지를 새로고침해주세요.</p><div class="rep-auth-msg"></div>';
